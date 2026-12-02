@@ -1,122 +1,69 @@
-import { BillingError, invalidInput } from "./errors.js";
-import type { Matter, Role } from "./matter.js";
+import { InvalidStateError, ValidationError } from "./errors.js";
+import type { Matter } from "./matter.js";
 import { divideRoundHalfUp, toHundredths } from "./money.js";
-import { billedTenths, type TimeEntry } from "./timeEntry.js";
+import type { Role } from "./rates.js";
+import type { TimeEntry } from "./timeEntry.js";
 
 export type InvoiceStatus = "draft" | "finalized" | "void";
 
 export interface InvoiceLine {
   readonly entryId: string;
-  readonly date: string;
-  readonly workerName: string;
   readonly role: Role;
-  readonly description: string;
   readonly minutes: number;
   readonly billedTenths: number;
-  readonly rateCents: number | null; // null on flat-fee matters
-  readonly amountCents: number | null; // null on flat-fee matters
+  readonly rateCents: number | null;
+  readonly amountCents: number | null;
 }
 
-export interface InvoiceAmounts {
+export interface InvoiceView {
+  readonly id: string;
+  readonly matterId: string;
+  readonly status: InvoiceStatus;
+  readonly number: string | null;
   readonly lines: readonly InvoiceLine[];
   readonly flatFeeCents: number | null;
   readonly subtotalCents: number;
-  readonly discountPercent: number;
+  readonly discountBasisPoints: number;
   readonly discountCents: number;
   readonly totalCents: number;
 }
 
+type InvoiceAmounts = Omit<InvoiceView, "id" | "matterId" | "status" | "number">;
+
 const TENTHS_PER_HOUR = 10;
-const BASIS_POINTS_PER_WHOLE = 10_000;
-
-export function parseDiscountPercent(percent: number): number {
-  const basisPoints = toHundredths(percent, "discount");
-  if (basisPoints < 0 || basisPoints > BASIS_POINTS_PER_WHOLE) {
-    throw invalidInput("discount must be between 0 and 100 percent");
-  }
-  return basisPoints;
-}
-
-export function calculateInvoice(
-  matter: Matter,
-  entries: readonly TimeEntry[],
-  discountBasisPoints: number,
-): InvoiceAmounts {
-  const flatFeeCents = matter.flatFeeCents;
-  const lines: InvoiceLine[] = entries.map((entry) => {
-    const tenths = billedTenths(entry.minutes);
-    const rateCents = flatFeeCents === null ? matter.rateCentsFor(entry.role) : null;
-    return Object.freeze({
-      entryId: entry.id,
-      date: entry.date,
-      workerName: entry.workerName,
-      role: entry.role,
-      description: entry.description,
-      minutes: entry.minutes,
-      billedTenths: tenths,
-      rateCents,
-      amountCents: rateCents === null ? null : divideRoundHalfUp(rateCents * tenths, TENTHS_PER_HOUR),
-    });
-  });
-
-  const subtotalCents = flatFeeCents ?? lines.reduce((sum, line) => sum + (line.amountCents ?? 0), 0);
-  const discountCents = divideRoundHalfUp(subtotalCents * discountBasisPoints, BASIS_POINTS_PER_WHOLE);
-
-  return Object.freeze({
-    lines: Object.freeze(lines),
-    flatFeeCents,
-    subtotalCents,
-    discountPercent: discountBasisPoints / 100,
-    discountCents,
-    totalCents: subtotalCents - discountCents,
-  });
-}
+const FULL_DISCOUNT_BASIS_POINTS = 10_000;
 
 export class Invoice {
   readonly id: string;
-  readonly matterId: string;
-  readonly entryIds: readonly string[];
+  readonly #matter: Matter;
+  readonly #entries: readonly TimeEntry[];
   #status: InvoiceStatus = "draft";
   #number: string | null = null;
   #discountBasisPoints: number;
   #finalAmounts: InvoiceAmounts | null = null;
 
-  constructor(id: string, matterId: string, entryIds: readonly string[], discountBasisPoints: number) {
+  constructor(id: string, matter: Matter, entries: readonly TimeEntry[], discountPercent: number) {
     this.id = id;
-    this.matterId = matterId;
-    this.entryIds = Object.freeze([...entryIds]);
-    this.#discountBasisPoints = discountBasisPoints;
+    this.#matter = matter;
+    this.#entries = Object.freeze([...entries]);
+    this.#discountBasisPoints = parseDiscount(discountPercent);
   }
 
-  get status(): InvoiceStatus {
-    return this.#status;
-  }
+  get matterId(): string { return this.#matter.id; }
+  get status(): InvoiceStatus { return this.#status; }
+  get label(): string { return this.#number ?? this.id; }
+  get isActive(): boolean { return this.#status !== "void"; }
+  includes(entryId: string): boolean { return this.#entries.some((entry) => entry.id === entryId); }
 
-  get number(): string | null {
-    return this.#number;
-  }
-
-  get discountBasisPoints(): number {
-    return this.#discountBasisPoints;
-  }
-
-  get finalAmounts(): InvoiceAmounts | null {
-    return this.#finalAmounts;
-  }
-
-  get isActive(): boolean {
-    return this.#status !== "void";
-  }
-
-  setDiscount(basisPoints: number): void {
+  setDiscount(percent: number): void {
     this.requireStatus("draft", "change the discount on");
-    this.#discountBasisPoints = basisPoints;
+    this.#discountBasisPoints = parseDiscount(percent);
   }
 
-  finalize(number: string, amounts: InvoiceAmounts): void {
+  finalize(takeNumber: () => string): void {
     this.requireStatus("draft", "finalize");
-    this.#number = number;
-    this.#finalAmounts = amounts;
+    this.#finalAmounts = this.#calculate();
+    this.#number = takeNumber();
     this.#status = "finalized";
   }
 
@@ -126,8 +73,35 @@ export class Invoice {
   }
 
   requireStatus(expected: InvoiceStatus, action: string): void {
-    if (this.#status !== expected) {
-      throw new BillingError("INVALID_STATE", `cannot ${action} a ${this.#status} invoice`);
-    }
+    if (this.#status === expected) return;
+    throw new InvalidStateError(`cannot ${action} invoice ${this.label} because it is ${this.#status}`);
   }
+
+  view(): InvoiceView {
+    const header = { id: this.id, matterId: this.matterId, status: this.#status, number: this.#number };
+    return Object.freeze({ ...header, ...(this.#finalAmounts ?? this.#calculate()) });
+  }
+
+  #calculate(): InvoiceAmounts {
+    const flatFeeCents = this.#matter.flatFeeCents;
+    const lines = Object.freeze(this.#entries.map((entry) => this.#lineFor(entry, flatFeeCents === null)));
+    const subtotalCents = flatFeeCents ?? lines.reduce((sum, line) => sum + (line.amountCents ?? 0), 0);
+    const discountBasisPoints = this.#discountBasisPoints;
+    const discountCents = divideRoundHalfUp(subtotalCents * discountBasisPoints, FULL_DISCOUNT_BASIS_POINTS);
+    const totalCents = subtotalCents - discountCents;
+    return Object.freeze({ lines, flatFeeCents, subtotalCents, discountBasisPoints, discountCents, totalCents });
+  }
+
+  #lineFor(entry: TimeEntry, billsHours: boolean): InvoiceLine {
+    const rateCents = billsHours ? this.#matter.rateCentsFor(entry.role) : null;
+    const amountCents = rateCents === null ? null : divideRoundHalfUp(rateCents * entry.tenths, TENTHS_PER_HOUR);
+    const { id: entryId, role, minutes, tenths: billedTenths } = entry;
+    return Object.freeze({ entryId, role, minutes, billedTenths, rateCents, amountCents });
+  }
+}
+
+function parseDiscount(percent: number): number {
+  const basisPoints = toHundredths(percent, "discount");
+  if (basisPoints >= 0 && basisPoints <= FULL_DISCOUNT_BASIS_POINTS) return basisPoints;
+  throw new ValidationError(`discount must be between 0 and 100 percent, got ${percent}`);
 }

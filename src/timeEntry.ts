@@ -1,9 +1,10 @@
-import { invalidInput } from "./errors.js";
-import { parseRole, type Role } from "./matter.js";
+import { requireText, show, ValidationError } from "./errors.js";
+import { parseRole, type Role } from "./rates.js";
 
-export const MAX_DESCRIPTION_LENGTH = 200;
-export const MAX_MINUTES_PER_ENTRY = 24 * 60;
+const MAX_DESCRIPTION_LENGTH = 200;
+const MAX_MINUTES = 24 * 60;
 const MINUTES_PER_TENTH = 6;
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 export interface TimeEntryInput {
   readonly matterId: string;
@@ -14,7 +15,14 @@ export interface TimeEntryInput {
   readonly description: string;
 }
 
-export interface TimeEntry {
+export type TimeEntryChanges = Partial<Omit<TimeEntryInput, "matterId">>;
+
+export function billedTenths(minutes: number): number {
+  const remainder = minutes % MINUTES_PER_TENTH;
+  return (minutes - remainder) / MINUTES_PER_TENTH + (remainder > 0 ? 1 : 0);
+}
+
+export class TimeEntry {
   readonly id: string;
   readonly matterId: string;
   readonly workerName: string;
@@ -22,55 +30,45 @@ export interface TimeEntry {
   readonly date: string;
   readonly minutes: number;
   readonly description: string;
+
+  constructor(id: string, input: TimeEntryInput, today: string) {
+    this.id = id;
+    this.matterId = input.matterId;
+    this.workerName = requireText(input.workerName, "worker name");
+    this.role = parseRole(input.role);
+    this.date = parseWorkDate(input.date, today);
+    this.minutes = parseMinutes(input.minutes);
+    this.description = parseDescription(input.description);
+    Object.freeze(this);
+  }
+
+  get tenths(): number { return billedTenths(this.minutes); }
+
+  withChanges(changes: TimeEntryChanges, today: string): TimeEntry {
+    return new TimeEntry(this.id, { ...this, ...changes, matterId: this.matterId }, today);
+  }
 }
 
-export function billedTenths(minutes: number): number {
-  return Math.ceil(minutes / MINUTES_PER_TENTH);
+function parseWorkDate(value: unknown, today: string): string {
+  if (!isRealDate(value)) throw new ValidationError(`date must be a real YYYY-MM-DD date, got ${show(value)}`);
+  if (value > today) throw new ValidationError(`date ${value} is in the future (today is ${today})`);
+  return value;
 }
 
-export function isIsoDate(value: unknown): value is string {
-  if (typeof value !== "string") {
-    return false;
-  }
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
-  if (!match) {
-    return false;
-  }
-  const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
-  const date = new Date(Date.UTC(year, month - 1, day));
-  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+function isRealDate(value: unknown): value is string {
+  if (typeof value !== "string" || !ISO_DATE.test(value)) return false;
+  const date = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().startsWith(value);
 }
 
-export function validateTimeEntry(
-  input: Omit<TimeEntryInput, "matterId">,
-  today: string,
-): Omit<TimeEntry, "id" | "matterId"> {
-  const workerName = typeof input.workerName === "string" ? input.workerName.trim() : "";
-  if (workerName === "") {
-    throw invalidInput("the name of the person who did the work is required");
-  }
+function parseMinutes(value: unknown): number {
+  if (typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= MAX_MINUTES) return value;
+  throw new ValidationError(`minutes must be a whole number from 1 to ${MAX_MINUTES}, got ${show(value)}`);
+}
 
-  const role = parseRole(input.role);
-
-  if (!isIsoDate(input.date)) {
-    throw invalidInput("date must be a real date written as YYYY-MM-DD");
-  }
-  if (input.date > today) {
-    throw invalidInput("date cannot be in the future");
-  }
-
-  const { minutes } = input;
-  if (typeof minutes !== "number" || !Number.isInteger(minutes) || minutes < 1 || minutes > MAX_MINUTES_PER_ENTRY) {
-    throw invalidInput(`minutes must be a whole number from 1 to ${MAX_MINUTES_PER_ENTRY}`);
-  }
-
-  const description = typeof input.description === "string" ? input.description.trim() : "";
-  if (description === "") {
-    throw invalidInput("description is required");
-  }
-  if ([...description].length > MAX_DESCRIPTION_LENGTH) { // code points, so an emoji counts as one
-    throw invalidInput(`description must be at most ${MAX_DESCRIPTION_LENGTH} characters`);
-  }
-
-  return { workerName, role, date: input.date, minutes, description };
+function parseDescription(value: unknown): string {
+  const description = requireText(value, "description");
+  const length = [...description].length;
+  if (length <= MAX_DESCRIPTION_LENGTH) return description;
+  throw new ValidationError(`description must be at most ${MAX_DESCRIPTION_LENGTH} characters, got ${length}`);
 }

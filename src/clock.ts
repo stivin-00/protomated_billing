@@ -3,12 +3,7 @@ export interface Clock {
 }
 
 export function systemClock(timeZone: string, now: () => Date = () => new Date()): Clock {
-  const format = new Intl.DateTimeFormat("en-US", {
-    timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  });
+  const format = new Intl.DateTimeFormat("en-US", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" });
   return {
     today() {
       const parts = format.formatToParts(now());
