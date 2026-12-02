@@ -1,4 +1,5 @@
-import { Billing, BillingError, type Clock, type TimeEntryInput } from "../src/index.js";
+import { expect } from "vitest";
+import { Billing, type Clock, type TimeEntryInput } from "../src/index.js";
 
 export class TestClock implements Clock {
   date: string;
@@ -12,7 +13,7 @@ export class TestClock implements Clock {
   }
 }
 
-export function newBilling(today = "2026-06-15"): { billing: Billing; clock: TestClock } {
+export function newBilling(today = "2026-06-15") {
   const clock = new TestClock(today);
   return { billing: new Billing(clock), clock };
 }
@@ -29,14 +30,19 @@ export function work(matterId: string, changes: Partial<TimeEntryInput> = {}): T
   };
 }
 
-export function errorCode(action: () => unknown): string | undefined {
+type ErrorClass = abstract new (...args: never[]) => Error;
+
+export function expectError(action: () => unknown, errorClass: ErrorClass): void {
+  let thrown: unknown;
   try {
     action();
   } catch (error) {
-    if (error instanceof BillingError) {
-      return error.code;
-    }
-    throw error;
+    thrown = error;
   }
-  return undefined;
+  expect(thrown).toBeInstanceOf(errorClass);
 }
+
+export const ids = (items: readonly { id: string }[]) => items.map((item) => item.id);
+
+export const lineIds = (invoice: { lines: readonly { entryId: string }[] }) =>
+  invoice.lines.map((line) => line.entryId);

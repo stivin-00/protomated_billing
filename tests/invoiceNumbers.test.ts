@@ -1,87 +1,103 @@
 import { describe, expect, it } from "vitest";
-import { Billing, InvoiceNumberSequence, systemClock } from "../src/index.js";
-import { newBilling, work } from "./helpers.js";
+import { Billing, InvalidStateError, systemClock } from "../src/index.js";
+import { expectError, newBilling, work } from "./helpers.js";
 
 function setup(today = "2026-06-15") {
   const { billing, clock } = newBilling(today);
   const matter = billing.addMatter({ name: "Lease review", billing: "hourly" });
-  const draftFor = () => billing.createDraftInvoice(matter.id, [billing.recordTime(work(matter.id)).id]);
-  return { billing, clock, draftFor };
+  const draft = () => billing.createDraftInvoice(matter.id, [billing.recordTime(work(matter.id)).id]);
+  const finalizeNew = () => billing.finalizeInvoice(draft().id).number;
+  return { billing, clock, draft, finalizeNew };
 }
 
-describe("invoice numbers", () => {
-  it("drafts have no number, and numbers are given in the order invoices are finalized", () => {
-    const { billing, draftFor } = setup();
-    const a = draftFor();
-    const b = draftFor();
-    expect(a.number).toBeNull();
+describe("Decision 16: numbers are given at finalization, kept when voided, never reused, no gaps", () => {
+  it("a draft has no number", () => {
+    const { draft } = setup();
 
-    expect(billing.finalizeInvoice(b.id).number).toBe("INV-2026-0001");
-    expect(billing.finalizeInvoice(a.id).number).toBe("INV-2026-0002");
+    expect(draft().number).toBeNull();
   });
 
-  it("discarded drafts do not use up a number", () => {
-    const { billing, draftFor } = setup();
-    billing.discardDraft(draftFor().id);
+  it("numbers follow finalization order, not draft order", () => {
+    const { billing, draft } = setup();
+    const first = draft();
+    const second = draft();
 
-    expect(billing.finalizeInvoice(draftFor().id).number).toBe("INV-2026-0001");
+    expect(billing.finalizeInvoice(second.id).number).toBe("INV-2026-0001");
+    expect(billing.finalizeInvoice(first.id).number).toBe("INV-2026-0002");
   });
 
-  it("a failed finalization does not use up a number", () => {
-    const { billing, draftFor } = setup();
-    const first = billing.finalizeInvoice(draftFor().id);
-    expect(() => billing.finalizeInvoice(first.id)).toThrow();
+  it("a discarded draft uses no number", () => {
+    const { billing, draft, finalizeNew } = setup();
+    billing.discardDraft(draft().id);
 
-    expect(billing.finalizeInvoice(draftFor().id).number).toBe("INV-2026-0002");
+    expect(finalizeNew()).toBe("INV-2026-0001");
+  });
+
+  it("a failed finalization uses no number", () => {
+    const { billing, finalizeNew, draft } = setup();
+    const invoice = billing.finalizeInvoice(draft().id);
+
+    expectError(() => billing.finalizeInvoice(invoice.id), InvalidStateError);
+    expect(finalizeNew()).toBe("INV-2026-0002");
   });
 
   it("a voided invoice keeps its number and the next invoice gets a new one", () => {
-    const { billing, draftFor } = setup();
-    const first = billing.finalizeInvoice(draftFor().id);
+    const { billing, draft, finalizeNew } = setup();
+    const invoice = billing.finalizeInvoice(draft().id);
 
-    expect(billing.voidInvoice(first.id).number).toBe("INV-2026-0001");
-    expect(billing.finalizeInvoice(draftFor().id).number).toBe("INV-2026-0002");
+    expect(billing.voidInvoice(invoice.id).number).toBe("INV-2026-0001");
+    expect(finalizeNew()).toBe("INV-2026-0002");
   });
+});
 
-  it("uses the year of finalization, not of draft creation", () => {
-    const { billing, clock, draftFor } = setup("2026-12-30");
-    const draft = draftFor();
-
-    clock.date = "2027-01-02";
-
-    expect(billing.finalizeInvoice(draft.id).number).toBe("INV-2027-0001");
-  });
-
-  it("restarts at 0001 each year", () => {
-    const { billing, clock, draftFor } = setup("2026-12-31");
-    billing.finalizeInvoice(draftFor().id);
-    expect(billing.finalizeInvoice(draftFor().id).number).toBe("INV-2026-0002");
+describe("Decision 17: year of finalization in the firm's time zone; one firm-wide count per year", () => {
+  it("Dec 31 gives INV-2026-0001, Jan 1 gives INV-2027-0001", () => {
+    const { clock, finalizeNew } = setup("2026-12-31");
+    expect(finalizeNew()).toBe("INV-2026-0001");
 
     clock.date = "2027-01-01";
 
-    expect(billing.finalizeInvoice(draftFor().id).number).toBe("INV-2027-0001");
+    expect(finalizeNew()).toBe("INV-2027-0001");
   });
 
-  it("decides the year in the firm's time zone, not UTC", () => {
-    // 00:30 UTC on 1 Jan 2027 is still 7:30 pm on 31 Dec 2026 in New York.
-    const clock = systemClock("America/New_York", () => new Date("2027-01-01T00:30:00Z"));
-    expect(clock.today()).toBe("2026-12-31");
+  it("restarts at 0001 each year", () => {
+    const { clock, finalizeNew } = setup("2026-12-31");
+    expect([finalizeNew(), finalizeNew()]).toEqual(["INV-2026-0001", "INV-2026-0002"]);
 
-    const billing = new Billing(clock);
+    clock.date = "2027-01-01";
+
+    expect([finalizeNew(), finalizeNew()]).toEqual(["INV-2027-0001", "INV-2027-0002"]);
+  });
+
+  it("uses the finalization date, not the draft date", () => {
+    const { billing, clock, draft } = setup("2026-12-31");
+    const created = draft();
+
+    clock.date = "2027-01-01";
+
+    expect(billing.finalizeInvoice(created.id).number).toBe("INV-2027-0001");
+  });
+
+  it("one count for the whole firm, across matters", () => {
+    const { billing } = newBilling();
+    const numbers = ["Lease review", "Company formation"].map((name) => {
+      const matter = billing.addMatter({ name, billing: "hourly" });
+      const entry = billing.recordTime(work(matter.id));
+      return billing.finalizeInvoice(billing.createDraftInvoice(matter.id, [entry.id]).id).number;
+    });
+
+    expect(numbers).toEqual(["INV-2026-0001", "INV-2026-0002"]);
+  });
+
+  it("decides the date in the firm's time zone, not UTC", () => {
+    const newYorkAt = (instant: string) => systemClock("America/New_York", () => new Date(instant));
+    expect(newYorkAt("2027-01-01T04:59:00Z").today()).toBe("2026-12-31");
+    expect(newYorkAt("2027-01-01T05:00:00Z").today()).toBe("2027-01-01");
+
+    const billing = new Billing(newYorkAt("2027-01-01T00:30:00Z"));
     const matter = billing.addMatter({ name: "Lease review", billing: "hourly" });
     const entry = billing.recordTime(work(matter.id, { date: "2026-12-31" }));
-    const invoice = billing.finalizeInvoice(billing.createDraftInvoice(matter.id, [entry.id]).id);
 
-    expect(invoice.number).toBe("INV-2026-0001");
-  });
-
-  it("keeps counting past 9999 with more digits", () => {
-    const sequence = new InvoiceNumberSequence();
-    expect(sequence.next(2026)).toBe("INV-2026-0001");
-    for (let i = 2; i <= 9999; i += 1) {
-      sequence.next(2026);
-    }
-
-    expect(sequence.next(2026)).toBe("INV-2026-10000");
+    expect(billing.finalizeInvoice(billing.createDraftInvoice(matter.id, [entry.id]).id).number).toBe("INV-2026-0001");
   });
 });

@@ -1,82 +1,128 @@
 import { describe, expect, it } from "vitest";
-import { errorCode, newBilling, work } from "./helpers.js";
+import { NotFoundError, ValidationError } from "../src/index.js";
+import { expectError, newBilling, work } from "./helpers.js";
 
 function setup() {
   const { billing } = newBilling("2026-06-15");
   const matter = billing.addMatter({ name: "Lease review", billing: "hourly" });
-  return { billing, matter };
+  const record = (changes: Parameters<typeof work>[1]) => () => billing.recordTime(work(matter.id, changes));
+  return { billing, matter, record };
 }
 
-describe("time entry validation", () => {
-  it("trims the description and rejects an empty or whitespace-only one", () => {
-    const { billing, matter } = setup();
+describe("Decision 11: role must be exactly Partner, Associate or Paralegal", () => {
+  it.each(["Partner", "Associate", "Paralegal"])("stores %s", (role) => {
+    const { record } = setup();
 
-    expect(billing.recordTime(work(matter.id, { description: "  Call with client  " })).description).toBe(
-      "Call with client",
-    );
-    expect(errorCode(() => billing.recordTime(work(matter.id, { description: "" })))).toBe("INVALID_INPUT");
-    expect(errorCode(() => billing.recordTime(work(matter.id, { description: "   " })))).toBe("INVALID_INPUT");
+    expect(record({ role })().role).toBe(role);
   });
 
-  it("allows 200 characters and rejects 201, counting an emoji as one character", () => {
-    const { billing, matter } = setup();
-    const record = (description: string) => () => billing.recordTime(work(matter.id, { description }));
+  it.each(["Of Counsel", "partner", "PARALEGAL", ""])("rejects %j with ValidationError and stores nothing", (role) => {
+    const { billing, matter, record } = setup();
 
-    expect(errorCode(record("a".repeat(200)))).toBeUndefined();
-    expect(errorCode(record("a".repeat(201)))).toBe("INVALID_INPUT");
-    expect(errorCode(record("📄".repeat(200)))).toBeUndefined();
-    expect(errorCode(record("📄".repeat(201)))).toBe("INVALID_INPUT");
+    expectError(record({ role }), ValidationError);
+    expect(billing.unbilledEntries(matter.id)).toEqual([]);
+  });
+});
+
+describe("Decision 12: description is trimmed, then 1–200 characters", () => {
+  it("stores the description trimmed", () => {
+    const { record } = setup();
+
+    expect(record({ description: "  Call with client  " })().description).toBe("Call with client");
   });
 
-  it("accepts whole minutes from 1 to 1440", () => {
-    const { billing, matter } = setup();
+  it.each([
+    ["empty", ""],
+    ["only spaces", "   "],
+  ])("rejects a description that is %s with ValidationError", (_label, description) => {
+    const { record } = setup();
 
-    expect(billing.recordTime(work(matter.id, { minutes: 1 })).minutes).toBe(1);
-    expect(billing.recordTime(work(matter.id, { minutes: 1440 })).minutes).toBe(1440);
+    expectError(record({ description }), ValidationError);
   });
 
-  it("rejects minutes that are 0, negative, fractional, over 1440 or not a number", () => {
-    const { billing, matter } = setup();
+  it("accepts 200 characters and rejects 201", () => {
+    const { record } = setup();
 
-    for (const minutes of [0, -5, 7.5, 1441, Number.NaN, "30" as unknown as number]) {
-      expect(errorCode(() => billing.recordTime(work(matter.id, { minutes })))).toBe("INVALID_INPUT");
-    }
+    expect(record({ description: "a".repeat(200) })().description).toBe("a".repeat(200));
+    expectError(record({ description: "a".repeat(201) }), ValidationError);
   });
 
-  it("rejects impossible dates and other formats", () => {
-    const { billing, matter } = setup();
+  it("counts an emoji as one character: 200 accepted, 201 rejected", () => {
+    const { record } = setup();
 
-    for (const date of ["2026-02-30", "2026-13-01", "2026-6-1", "15/06/2026", ""]) {
-      expect(errorCode(() => billing.recordTime(work(matter.id, { date })))).toBe("INVALID_INPUT");
-    }
-    expect(billing.recordTime(work(matter.id, { date: "2024-02-29" })).date).toBe("2024-02-29");
+    expect(record({ description: "📄".repeat(200) })().description).toBe("📄".repeat(200));
+    expectError(record({ description: "📄".repeat(201) }), ValidationError);
+  });
+
+  it("counts the length after trimming", () => {
+    const { record } = setup();
+
+    expect(record({ description: `  ${"a".repeat(200)}  ` })().description).toBe("a".repeat(200));
+  });
+});
+
+describe("Decision 13: minutes are a whole number from 1 to 1440", () => {
+  it("stores 1 and 1440", () => {
+    const { record } = setup();
+
+    expect([record({ minutes: 1 })().minutes, record({ minutes: 1440 })().minutes]).toEqual([1, 1440]);
+  });
+
+  it.each([
+    ["0", 0],
+    ["negative", -5],
+    ["a fraction", 7.5],
+    ["1441", 1441],
+    ["NaN", Number.NaN],
+    ["the text '30'", "30" as unknown as number],
+  ])("rejects %s with ValidationError", (_label, minutes) => {
+    const { record } = setup();
+
+    expectError(record({ minutes }), ValidationError);
+  });
+});
+
+describe("Decision 14: real date not in the future, name required, matter must exist", () => {
+  it.each(["2026-02-30", "2026-13-01", "2026-6-1", "15/06/2026", ""])(
+    "rejects the date %j with ValidationError",
+    (date) => {
+      const { record } = setup();
+
+      expectError(record({ date }), ValidationError);
+    },
+  );
+
+  it("accepts a leap day", () => {
+    const { record } = setup();
+
+    expect(record({ date: "2024-02-29" })().date).toBe("2024-02-29");
   });
 
   it("accepts today and rejects tomorrow", () => {
-    const { billing, matter } = setup();
+    const { record } = setup();
 
-    expect(billing.recordTime(work(matter.id, { date: "2026-06-15" })).date).toBe("2026-06-15");
-    expect(errorCode(() => billing.recordTime(work(matter.id, { date: "2026-06-16" })))).toBe("INVALID_INPUT");
+    expect(record({ date: "2026-06-15" })().date).toBe("2026-06-15");
+    expectError(record({ date: "2026-06-16" }), ValidationError);
   });
 
-  it("rejects unknown roles, including different capitalization", () => {
-    const { billing, matter } = setup();
+  it.each([
+    ["empty", ""],
+    ["only spaces", "  "],
+  ])("rejects a name that is %s with ValidationError", (_label, workerName) => {
+    const { record } = setup();
 
-    for (const role of ["Of Counsel", "partner", "PARALEGAL", ""]) {
-      expect(errorCode(() => billing.recordTime(work(matter.id, { role })))).toBe("INVALID_INPUT");
-    }
+    expectError(record({ workerName }), ValidationError);
   });
 
-  it("requires the worker's name", () => {
-    const { billing, matter } = setup();
+  it("stores the name trimmed", () => {
+    const { record } = setup();
 
-    expect(errorCode(() => billing.recordTime(work(matter.id, { workerName: "" })))).toBe("INVALID_INPUT");
-    expect(errorCode(() => billing.recordTime(work(matter.id, { workerName: "  " })))).toBe("INVALID_INPUT");
+    expect(record({ workerName: "  Dana Reyes " })().workerName).toBe("Dana Reyes");
   });
 
-  it("rejects time on a matter that does not exist", () => {
+  it("an unknown matter throws NotFoundError", () => {
     const { billing } = setup();
 
-    expect(errorCode(() => billing.recordTime(work("M999")))).toBe("NOT_FOUND");
+    expectError(() => billing.recordTime(work("no-such-matter")), NotFoundError);
   });
 });

@@ -1,53 +1,47 @@
 import { describe, expect, it } from "vitest";
-import { divideRoundHalfUp } from "../src/index.js";
 import { newBilling, work } from "./helpers.js";
 
-describe("money rounding", () => {
-  it.each([
-    [0, 10, 0],
-    [4, 10, 0],
-    [5, 10, 1],
-    [14, 10, 1],
-    [15, 10, 2],
-    [49_995, 10_000, 5],
-  ])("divideRoundHalfUp(%i, %i) is %i", (numerator, denominator, expected) => {
-    expect(divideRoundHalfUp(numerator, denominator)).toBe(expected);
+function partnerMatterAt(dollarsPerHour: number) {
+  const { billing } = newBilling();
+  const matter = billing.addMatter({ name: "Lease review", billing: "hourly" });
+  matter.setRateOverride("Partner", dollarsPerHour);
+  const tenthOfAnHour = () => billing.recordTime(work(matter.id, { minutes: 6 })).id;
+  return { billing, matter, tenthOfAnHour };
+}
+
+describe("Decision 2: money is integer cents; each line rounds half-up to the cent", () => {
+  it("a $333.33 override for 0.1 h = 3333 cents", () => {
+    const { billing, matter, tenthOfAnHour } = partnerMatterAt(333.33);
+
+    const invoice = billing.createDraftInvoice(matter.id, [tenthOfAnHour()]);
+
+    expect(invoice.lines.map((l) => l.amountCents)).toEqual([3333]);
   });
 
-  it("rounds each line to the cent before adding them up", () => {
-    const { billing } = newBilling();
-    const matter = billing.addMatter({ name: "Lease review", billing: "hourly" });
-    matter.setRateOverride("Partner", 333.33);
-    const ids = [1, 2, 3].map(() => billing.recordTime(work(matter.id, { minutes: 6 })).id);
+  it("a $333.45 override for 0.1 h = 3335 cents (3334.5 rounds up, not to even or down)", () => {
+    const { billing, matter, tenthOfAnHour } = partnerMatterAt(333.45);
 
-    const invoice = billing.createDraftInvoice(matter.id, ids);
+    const invoice = billing.createDraftInvoice(matter.id, [tenthOfAnHour()]);
 
-    expect(invoice.lines.map((line) => line.amountCents)).toEqual([33_33, 33_33, 33_33]);
-    expect(invoice.subtotalCents).toBe(99_99);
+    expect(invoice.lines.map((l) => l.amountCents)).toEqual([3335]);
   });
 
-  it("rounds half a cent on a line up", () => {
-    const { billing } = newBilling();
-    const matter = billing.addMatter({ name: "Lease review", billing: "hourly" });
-    matter.setRateOverride("Partner", 333.35);
-    const entry = billing.recordTime(work(matter.id, { minutes: 6 }));
+  it("subtotal is the sum of rounded lines: 3 × 3333 = 9999, not 10000", () => {
+    const { billing, matter, tenthOfAnHour } = partnerMatterAt(333.33);
 
-    const invoice = billing.createDraftInvoice(matter.id, [entry.id]);
+    const invoice = billing.createDraftInvoice(matter.id, [tenthOfAnHour(), tenthOfAnHour(), tenthOfAnHour()]);
 
-    expect(invoice.lines.map((line) => line.amountCents)).toEqual([33_34]);
+    expect(invoice.lines.map((l) => l.amountCents)).toEqual([3333, 3333, 3333]);
+    expect(invoice.subtotalCents).toBe(9999);
   });
+});
 
-  it("rounds the discount half up, then subtracts it ($33.30 less 15% is $28.30)", () => {
-    const { billing } = newBilling();
-    const matter = billing.addMatter({ name: "Lease review", billing: "hourly" });
-    matter.setRateOverride("Partner", 333);
-    const entry = billing.recordTime(work(matter.id, { minutes: 6 }));
+describe("Decision 3: discount rounds half-up; total = subtotal − discount", () => {
+  it("15% of 3330 cents = 500 (499.5 rounded up) → total 2830", () => {
+    const { billing, matter, tenthOfAnHour } = partnerMatterAt(333);
 
-    const invoice = billing.createDraftInvoice(matter.id, [entry.id], 15);
+    const invoice = billing.createDraftInvoice(matter.id, [tenthOfAnHour()], 15);
 
-    expect(invoice.subtotalCents).toBe(33_30);
-    expect(invoice.discountCents).toBe(5_00);
-    expect(invoice.totalCents).toBe(28_30);
-    expect(invoice.subtotalCents - invoice.discountCents).toBe(invoice.totalCents);
+    expect([invoice.subtotalCents, invoice.discountCents, invoice.totalCents]).toEqual([3330, 500, 2830]);
   });
 });

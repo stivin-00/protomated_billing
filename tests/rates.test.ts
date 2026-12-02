@@ -1,57 +1,74 @@
 import { describe, expect, it } from "vitest";
-import { errorCode, newBilling, work } from "./helpers.js";
+import { ValidationError } from "../src/index.js";
+import { expectError, newBilling, work } from "./helpers.js";
 
-describe("hourly rates", () => {
-  it("uses the standard rate for each role", () => {
-    const { billing } = newBilling();
-    const matter = billing.addMatter({ name: "Lease review", billing: "hourly" });
-    const ids = (["Partner", "Associate", "Paralegal"] as const).map(
+function hourlyMatter() {
+  const { billing } = newBilling();
+  const matter = billing.addMatter({ name: "Lease review", billing: "hourly" });
+  return { billing, matter };
+}
+
+describe("standard rates", () => {
+  it("an hour bills Partner 40000, Associate 25000, Paralegal 12000 cents", () => {
+    const { billing, matter } = hourlyMatter();
+    const entryIds = (["Partner", "Associate", "Paralegal"] as const).map(
       (role) => billing.recordTime(work(matter.id, { role })).id,
     );
 
-    const invoice = billing.createDraftInvoice(matter.id, ids);
+    const invoice = billing.createDraftInvoice(matter.id, entryIds);
 
-    expect(invoice.lines.map((line) => line.amountCents)).toEqual([400_00, 250_00, 120_00]);
+    expect(invoice.lines.map((l) => l.amountCents)).toEqual([40000, 25000, 12000]);
   });
+});
 
-  it("a matter override replaces the rate for that role only", () => {
-    const { billing } = newBilling();
-    const matter = billing.addMatter({ name: "Lease review", billing: "hourly" });
+describe("Decision 10: overrides are more than $0, at most 2 decimals, only for the three roles", () => {
+  it("an override changes that role on that matter only", () => {
+    const { billing, matter } = hourlyMatter();
+    const other = billing.addMatter({ name: "Other matter", billing: "hourly" });
 
     matter.setRateOverride("Associate", 300);
 
-    expect(matter.rateCentsFor("Associate")).toBe(300_00);
-    expect(matter.rateCentsFor("Partner")).toBe(400_00);
-    expect(matter.rateCentsFor("Paralegal")).toBe(120_00);
+    expect([matter.rateCentsFor("Associate"), matter.rateCentsFor("Partner"), other.rateCentsFor("Associate")]).toEqual(
+      [30000, 40000, 25000],
+    );
+  });
+
+  it("clearing an override brings back the standard rate", () => {
+    const { matter } = hourlyMatter();
+    matter.setRateOverride("Associate", 300);
 
     matter.clearRateOverride("Associate");
-    expect(matter.rateCentsFor("Associate")).toBe(250_00);
+
+    expect(matter.rateCentsFor("Associate")).toBe(25000);
   });
 
-  it("accepts an override in dollars and cents, such as $187.50", () => {
-    const { billing } = newBilling();
-    const matter = billing.addMatter({ name: "Lease review", billing: "hourly" });
-
+  it("$187.50 is stored as 18750 cents and bills 18750 for an hour", () => {
+    const { billing, matter } = hourlyMatter();
     matter.setRateOverride("Paralegal", 187.5);
+    const entry = billing.recordTime(work(matter.id, { role: "Paralegal" }));
 
-    expect(matter.rateCentsFor("Paralegal")).toBe(187_50);
+    const invoice = billing.createDraftInvoice(matter.id, [entry.id]);
+
+    expect(matter.rateCentsFor("Paralegal")).toBe(18750);
+    expect(invoice.lines.map((l) => l.amountCents)).toEqual([18750]);
   });
 
-  it("rejects overrides that are zero, negative or finer than a cent", () => {
-    const { billing } = newBilling();
-    const matter = billing.addMatter({ name: "Lease review", billing: "hourly" });
+  it.each([
+    ["0", 0],
+    ["negative", -50],
+    ["with 3 decimals", 133.335],
+    ["NaN", Number.NaN],
+  ])("rejects an override that is %s with ValidationError and keeps the old rate", (_label, bad) => {
+    const { matter } = hourlyMatter();
+    matter.setRateOverride("Partner", 450);
 
-    for (const bad of [0, -50, 133.335, Number.NaN]) {
-      expect(errorCode(() => matter.setRateOverride("Partner", bad))).toBe("INVALID_INPUT");
-    }
-    expect(matter.rateCentsFor("Partner")).toBe(400_00);
+    expectError(() => matter.setRateOverride("Partner", bad), ValidationError);
+    expect(matter.rateCentsFor("Partner")).toBe(45000);
   });
 
-  it("rejects an override for a role that is not Partner, Associate or Paralegal", () => {
-    const { billing } = newBilling();
-    const matter = billing.addMatter({ name: "Lease review", billing: "hourly" });
+  it.each(["Of Counsel", "partner", "ASSOCIATE"])("rejects an override for role %j with ValidationError", (role) => {
+    const { matter } = hourlyMatter();
 
-    expect(errorCode(() => matter.setRateOverride("Of Counsel", 500))).toBe("INVALID_INPUT");
-    expect(errorCode(() => matter.setRateOverride("partner", 500))).toBe("INVALID_INPUT");
+    expectError(() => matter.setRateOverride(role, 500), ValidationError);
   });
 });

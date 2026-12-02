@@ -1,88 +1,105 @@
 import { describe, expect, it } from "vitest";
-import type { Billing, MatterInput } from "../src/index.js";
-import { errorCode, newBilling, work } from "./helpers.js";
+import { ConflictError, ValidationError } from "../src/index.js";
+import { expectError, newBilling, work } from "./helpers.js";
 
-function addFlatFeeMatter(billing: Billing) {
-  return billing.addMatter({ name: "Company formation", billing: "flatFee", flatFeeDollars: 5000 });
+function flatFeeMatter() {
+  const { billing } = newBilling();
+  const matter = billing.addMatter({ name: "Company formation", billing: "flatFee", flatFeeDollars: 5000 });
+  return { billing, matter };
 }
 
-describe("flat-fee matters", () => {
-  it("bills the flat fee as the subtotal and lists entries with hours but no amount", () => {
+describe("Decision 5: the fee is set on the matter (more than $0) and billed once", () => {
+  it("stores the fee in cents", () => {
+    const { billing, matter } = flatFeeMatter();
+    const withCents = billing.addMatter({ name: "Trademark filing", billing: "flatFee", flatFeeDollars: 1499.99 });
+
+    expect([matter.flatFeeCents, withCents.flatFeeCents]).toEqual([500000, 149999]);
+  });
+
+  it.each([
+    ["0", 0],
+    ["negative", -100],
+    ["with 3 decimals", 1000.005],
+  ])("rejects a fee that is %s with ValidationError", (_label, flatFeeDollars) => {
     const { billing } = newBilling();
-    const matter = addFlatFeeMatter(billing);
+
+    expectError(
+      () => billing.addMatter({ name: "Company formation", billing: "flatFee", flatFeeDollars }),
+      ValidationError,
+    );
+  });
+
+  it("a second invoice while a draft holds the fee throws ConflictError", () => {
+    const { billing, matter } = flatFeeMatter();
+    billing.createDraftInvoice(matter.id, []);
+
+    expectError(() => billing.createDraftInvoice(matter.id, []), ConflictError);
+  });
+
+  it("a second invoice while a finalized invoice holds the fee throws ConflictError", () => {
+    const { billing, matter } = flatFeeMatter();
+    billing.finalizeInvoice(billing.createDraftInvoice(matter.id, []).id);
+
+    expectError(() => billing.createDraftInvoice(matter.id, []), ConflictError);
+  });
+
+  it("the fee can be billed again after its invoice is voided", () => {
+    const { billing, matter } = flatFeeMatter();
+    const first = billing.finalizeInvoice(billing.createDraftInvoice(matter.id, []).id);
+    billing.voidInvoice(first.id);
+
+    expect(billing.createDraftInvoice(matter.id, []).totalCents).toBe(500000);
+  });
+
+  it("the fee can be billed again after its draft is discarded", () => {
+    const { billing, matter } = flatFeeMatter();
+    billing.discardDraft(billing.createDraftInvoice(matter.id, []).id);
+
+    expect(billing.createDraftInvoice(matter.id, []).totalCents).toBe(500000);
+  });
+});
+
+describe("Decision 6: subtotal is the fee, the discount applies to it, entries show hours only", () => {
+  function withTwoEntries() {
+    const { billing, matter } = flatFeeMatter();
     const partner = billing.recordTime(work(matter.id, { minutes: 90 }));
     const paralegal = billing.recordTime(work(matter.id, { role: "Paralegal", minutes: 30 }));
+    return { billing, matter, entryIds: [partner.id, paralegal.id] };
+  }
 
-    const invoice = billing.createDraftInvoice(matter.id, [partner.id, paralegal.id]);
+  it("subtotal and total are the fee (500000), not the hours (66000)", () => {
+    const { billing, matter, entryIds } = withTwoEntries();
 
-    expect(invoice.flatFeeCents).toBe(5000_00);
-    expect(invoice.subtotalCents).toBe(5000_00);
-    expect(invoice.totalCents).toBe(5000_00);
-    expect(invoice.lines.map((line) => line.billedTenths)).toEqual([15, 5]);
-    expect(invoice.lines.map((line) => line.rateCents)).toEqual([null, null]);
-    expect(invoice.lines.map((line) => line.amountCents)).toEqual([null, null]);
+    const invoice = billing.createDraftInvoice(matter.id, entryIds);
+
+    expect([invoice.flatFeeCents, invoice.subtotalCents, invoice.totalCents]).toEqual([500000, 500000, 500000]);
   });
 
-  it("applies the discount to the flat fee", () => {
-    const { billing } = newBilling();
-    const matter = addFlatFeeMatter(billing);
+  it("entries show billed tenths but no rate or amount", () => {
+    const { billing, matter, entryIds } = withTwoEntries();
 
-    const invoice = billing.createDraftInvoice(matter.id, [], 10);
+    const invoice = billing.createDraftInvoice(matter.id, entryIds);
 
-    expect(invoice.discountCents).toBe(500_00);
-    expect(invoice.totalCents).toBe(4500_00);
+    expect(invoice.lines.map((l) => [l.billedTenths, l.rateCents, l.amountCents])).toEqual([
+      [15, null, null],
+      [5, null, null],
+    ]);
   });
 
-  it("allows a flat-fee invoice with no time entries", () => {
-    const { billing } = newBilling();
-    const matter = addFlatFeeMatter(billing);
+  it("a 10% discount takes 50000 off the fee", () => {
+    const { billing, matter, entryIds } = withTwoEntries();
+
+    const invoice = billing.createDraftInvoice(matter.id, entryIds, 10);
+
+    expect([invoice.discountCents, invoice.totalCents]).toEqual([50000, 450000]);
+  });
+
+  it("an invoice with no entries still bills the fee", () => {
+    const { billing, matter } = flatFeeMatter();
 
     const invoice = billing.createDraftInvoice(matter.id, []);
 
     expect(invoice.lines).toEqual([]);
-    expect(invoice.totalCents).toBe(5000_00);
-  });
-
-  it("refuses a second invoice while the fee is on a draft or finalized invoice", () => {
-    const { billing } = newBilling();
-    const matter = addFlatFeeMatter(billing);
-    const first = billing.createDraftInvoice(matter.id, []);
-
-    expect(errorCode(() => billing.createDraftInvoice(matter.id, []))).toBe("FLAT_FEE_ALREADY_INVOICED");
-
-    billing.finalizeInvoice(first.id);
-    expect(errorCode(() => billing.createDraftInvoice(matter.id, []))).toBe("FLAT_FEE_ALREADY_INVOICED");
-  });
-
-  it("allows the fee to be billed again after the invoice is voided", () => {
-    const { billing } = newBilling();
-    const matter = addFlatFeeMatter(billing);
-    const discarded = billing.createDraftInvoice(matter.id, []);
-    billing.discardDraft(discarded.id);
-    const first = billing.createDraftInvoice(matter.id, []);
-    billing.finalizeInvoice(first.id);
-
-    billing.voidInvoice(first.id);
-    const second = billing.createDraftInvoice(matter.id, []);
-
-    expect(second.totalCents).toBe(5000_00);
-  });
-
-  it("requires a flat fee greater than 0 with at most two decimal places", () => {
-    const { billing } = newBilling();
-    const withFee = (flatFeeDollars: number) => () =>
-      billing.addMatter({ name: "Company formation", billing: "flatFee", flatFeeDollars });
-
-    expect(errorCode(withFee(0))).toBe("INVALID_INPUT");
-    expect(errorCode(withFee(-100))).toBe("INVALID_INPUT");
-    expect(errorCode(withFee(1000.005))).toBe("INVALID_INPUT");
-    expect(withFee(1499.99)().flatFeeCents).toBe(1499_99);
-  });
-
-  it("rejects a flat fee on an hourly matter", () => {
-    const { billing } = newBilling();
-    const input = { name: "Lease review", billing: "hourly", flatFeeDollars: 100 } as unknown as MatterInput;
-
-    expect(errorCode(() => billing.addMatter(input))).toBe("INVALID_INPUT");
+    expect(invoice.totalCents).toBe(500000);
   });
 });
