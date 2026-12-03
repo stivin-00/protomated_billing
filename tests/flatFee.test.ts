@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ConflictError, ValidationError } from "../src/index.js";
+import { ConflictError, ValidationError, type MatterInput } from "../src/index.js";
 import { expectError, newBilling, work } from "./helpers.js";
 
 function flatFeeMatter() {
@@ -101,5 +101,26 @@ describe("Decision 6: subtotal is the fee, the discount applies to it, entries s
 
     expect(invoice.lines).toEqual([]);
     expect(invoice.totalCents).toBe(500000);
+  });
+});
+
+describe("Decision 5: the billing type is checked and a matter can't change after creation", () => {
+  it.each([
+    ["a misspelled billing type", { name: "Formation", billing: "flat-fee", flatFeeDollars: 5000 }],
+    ["an hourly matter with a fee", { name: "Formation", billing: "hourly", flatFeeDollars: 5000 }],
+  ])("rejects %s with ValidationError", (_label, input) => {
+    const { billing } = newBilling();
+
+    expectError(() => billing.addMatter(input as unknown as MatterInput), ValidationError);
+  });
+
+  it("the billing type and fee can't be overwritten, so the fee can't be billed twice", () => {
+    const { billing, matter } = flatFeeMatter();
+    billing.finalizeInvoice(billing.createDraftInvoice(matter.id, []).id);
+
+    expect(() => Object.assign(matter, { billing: "hourly" })).toThrow(TypeError);
+    expect(() => Object.assign(matter, { flatFeeCents: 1 })).toThrow(TypeError);
+    expect([matter.billing, matter.flatFeeCents]).toEqual(["flatFee", 500000]);
+    expectError(() => billing.createDraftInvoice(matter.id, []), ConflictError);
   });
 });

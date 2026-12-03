@@ -1,21 +1,21 @@
 import type { Clock } from "./clock.js";
 import { ConflictError, NotFoundError, ValidationError } from "./errors.js";
 import { Invoice, type InvoiceView } from "./invoice.js";
-import { InvoiceNumberer } from "./invoiceNumberer.js";
+import { InvoiceNumberer, type InvoiceNumberSource } from "./invoiceNumberer.js";
 import { Matter, type MatterInput } from "./matter.js";
 import { TimeEntry, type TimeEntryChanges, type TimeEntryInput } from "./timeEntry.js";
 
 export class Billing {
   readonly #clock: Clock;
-  readonly #numberer: InvoiceNumberer;
+  readonly #numberer: InvoiceNumberSource;
   readonly #matters = new Map<string, Matter>();
   readonly #entries = new Map<string, TimeEntry>();
   readonly #invoices = new Map<string, Invoice>();
   #lastId = 0;
 
-  constructor(clock: Clock) {
+  constructor(clock: Clock, numberer: InvoiceNumberSource = new InvoiceNumberer(clock)) {
     this.#clock = clock;
-    this.#numberer = new InvoiceNumberer(clock);
+    this.#numberer = numberer;
   }
 
   addMatter(input: MatterInput): Matter { return store(this.#matters, new Matter(this.#newId("M"), input)); }
@@ -35,6 +35,7 @@ export class Billing {
   }
 
   unbilledEntries(matterId: string): TimeEntry[] {
+    this.getMatter(matterId);
     const entries = [...this.#entries.values()];
     return entries.filter((entry) => entry.matterId === matterId && !this.#activeInvoiceWith(entry.id));
   }
@@ -58,9 +59,9 @@ export class Billing {
     this.#invoices.delete(invoiceId);
   }
 
-  finalizeInvoice(invoiceId: string): InvoiceView {
+  finalizeInvoice(invoiceId: string, expectedTotalCents?: number): InvoiceView {
     const invoice = this.#invoice(invoiceId);
-    invoice.finalize(() => this.#numberer.next());
+    invoice.finalize(() => this.#numberer.next(), expectedTotalCents);
     return invoice.view();
   }
 

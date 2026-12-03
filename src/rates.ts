@@ -9,6 +9,8 @@ export const STANDARD_RATES_CENTS = Object.freeze({
 
 export type Role = keyof typeof STANDARD_RATES_CENTS;
 
+const MAX_OVERRIDE_MULTIPLE = 10;
+
 const isRole = (value: unknown): value is Role =>
   typeof value === "string" && Object.hasOwn(STANDARD_RATES_CENTS, value);
 
@@ -27,7 +29,12 @@ export class RateTable {
   override(role: string, dollarsPerHour: number): void {
     const knownRole = parseRole(role);
     const cents = toHundredths(dollarsPerHour, "hourly rate");
-    if (cents <= 0) throw new ValidationError(`hourly rate must be more than $0, got ${dollarsPerHour}`);
+    const maxCents = STANDARD_RATES_CENTS[knownRole] * MAX_OVERRIDE_MULTIPLE;
+    if (cents <= 0 || cents > maxCents) {
+      throw new ValidationError(
+        `${knownRole} rate must be from $0.01 to $${maxCents / 100} (in dollars, not cents), got ${dollarsPerHour}`,
+      );
+    }
     this.#overridesCents.set(knownRole, cents);
   }
 }

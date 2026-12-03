@@ -1,4 +1,4 @@
-import { requireText, ValidationError } from "./errors.js";
+import { requireText, show, ValidationError } from "./errors.js";
 import { toHundredths } from "./money.js";
 import { RateTable, type Role } from "./rates.js";
 
@@ -16,8 +16,9 @@ export class Matter {
   constructor(id: string, input: MatterInput) {
     this.id = id;
     this.name = requireText(input.name, "matter name");
-    this.billing = input.billing;
-    this.flatFeeCents = input.billing === "flatFee" ? parseFlatFee(input.flatFeeDollars) : null;
+    this.billing = parseBilling(input.billing);
+    this.flatFeeCents = parseFlatFee(input);
+    Object.freeze(this);
   }
 
   rateCentsFor(role: Role): number { return this.#rates.rateCentsFor(role); }
@@ -25,8 +26,17 @@ export class Matter {
   clearRateOverride(role: string): void { this.#rates.clearOverride(role); }
 }
 
-function parseFlatFee(dollars: number): number {
-  const cents = toHundredths(dollars, "flat fee");
-  if (cents <= 0) throw new ValidationError(`flat fee must be more than $0, got ${dollars}`);
+function parseBilling(value: unknown): "hourly" | "flatFee" {
+  if (value === "hourly" || value === "flatFee") return value;
+  throw new ValidationError(`billing must be "hourly" or "flatFee", got ${show(value)}`);
+}
+
+function parseFlatFee(input: MatterInput): number | null {
+  if (input.billing === "hourly") {
+    if ("flatFeeDollars" in input) throw new ValidationError("an hourly matter cannot have a flat fee");
+    return null;
+  }
+  const cents = toHundredths(input.flatFeeDollars, "flat fee");
+  if (cents <= 0) throw new ValidationError(`flat fee must be more than $0, got ${input.flatFeeDollars}`);
   return cents;
 }

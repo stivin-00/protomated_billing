@@ -169,3 +169,47 @@ describe("Decision 18: only finalized invoices can be voided; a void is kept and
     expect(billing.getInvoice(invoice.id).status).toBe("void");
   });
 });
+
+describe("Decision 9: finalizing can confirm the total that was reviewed", () => {
+  it("refuses with ConflictError if the total changed since review, stays a draft and uses no number", () => {
+    const { billing, matter, entry } = setup();
+    const reviewed = billing.createDraftInvoice(matter.id, [entry.id]);
+    matter.setRateOverride("Partner", 450);
+
+    expectError(() => billing.finalizeInvoice(reviewed.id, reviewed.totalCents), ConflictError);
+    const invoice = billing.getInvoice(reviewed.id);
+    expect([invoice.status, invoice.number, invoice.totalCents]).toEqual(["draft", null, 45000]);
+    expect(billing.finalizeInvoice(reviewed.id, 45000).number).toBe("INV-2026-0001");
+  });
+
+  it("finalizes when the reviewed total still matches", () => {
+    const { billing, matter, entry } = setup();
+    const reviewed = billing.createDraftInvoice(matter.id, [entry.id]);
+
+    const invoice = billing.finalizeInvoice(reviewed.id, 40000);
+
+    expect([invoice.status, invoice.totalCents]).toEqual(["finalized", 40000]);
+  });
+});
+
+describe("Decision 15: unbilledEntries needs a matter that exists", () => {
+  it("an unknown matter id throws NotFoundError instead of returning an empty list", () => {
+    const { billing } = setup();
+
+    expectError(() => billing.unbilledEntries("no-such-matter"), NotFoundError);
+  });
+});
+
+describe("Decision 18: a voided invoice keeps what it showed", () => {
+  it("lines keep the date, name, description and minutes after the entry is edited", () => {
+    const { billing, matter, entry } = setup();
+    const invoice = billing.finalizeInvoice(billing.createDraftInvoice(matter.id, [entry.id]).id);
+    billing.voidInvoice(invoice.id);
+
+    billing.updateTime(entry.id, { date: "2026-06-10", workerName: "Sam Lee", description: "Other work", minutes: 600 });
+
+    expect(billing.getInvoice(invoice.id).lines.map((l) => [l.date, l.workerName, l.description, l.minutes])).toEqual([
+      ["2026-06-01", "Dana Reyes", "Reviewed lease", 60],
+    ]);
+  });
+});

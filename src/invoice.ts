@@ -1,4 +1,5 @@
-import { InvalidStateError, ValidationError } from "./errors.js";
+import { ConflictError, InvalidStateError, ValidationError } from "./errors.js";
+import type { IssuedNumber } from "./invoiceNumberer.js";
 import type { Matter } from "./matter.js";
 import { divideRoundHalfUp, toHundredths } from "./money.js";
 import type { Role } from "./rates.js";
@@ -8,7 +9,10 @@ export type InvoiceStatus = "draft" | "finalized" | "void";
 
 export interface InvoiceLine {
   readonly entryId: string;
+  readonly date: string;
+  readonly workerName: string;
   readonly role: Role;
+  readonly description: string;
   readonly minutes: number;
   readonly billedTenths: number;
   readonly rateCents: number | null;
@@ -20,6 +24,7 @@ export interface InvoiceView {
   readonly matterId: string;
   readonly status: InvoiceStatus;
   readonly number: string | null;
+  readonly issuedOn: string | null;
   readonly lines: readonly InvoiceLine[];
   readonly flatFeeCents: number | null;
   readonly subtotalCents: number;
@@ -28,7 +33,7 @@ export interface InvoiceView {
   readonly totalCents: number;
 }
 
-type InvoiceAmounts = Omit<InvoiceView, "id" | "matterId" | "status" | "number">;
+type InvoiceAmounts = Omit<InvoiceView, "id" | "matterId" | "status" | "number" | "issuedOn">;
 
 const TENTHS_PER_HOUR = 10;
 const FULL_DISCOUNT_BASIS_POINTS = 10_000;
@@ -38,7 +43,7 @@ export class Invoice {
   readonly #matter: Matter;
   readonly #entries: readonly TimeEntry[];
   #status: InvoiceStatus = "draft";
-  #number: string | null = null;
+  #issued: IssuedNumber | null = null;
   #discountBasisPoints: number;
   #finalAmounts: InvoiceAmounts | null = null;
 
@@ -51,7 +56,7 @@ export class Invoice {
 
   get matterId(): string { return this.#matter.id; }
   get status(): InvoiceStatus { return this.#status; }
-  get label(): string { return this.#number ?? this.id; }
+  get label(): string { return this.#issued?.number ?? this.id; }
   get isActive(): boolean { return this.#status !== "void"; }
   includes(entryId: string): boolean { return this.#entries.some((entry) => entry.id === entryId); }
 
@@ -60,10 +65,16 @@ export class Invoice {
     this.#discountBasisPoints = parseDiscount(percent);
   }
 
-  finalize(takeNumber: () => string): void {
+  finalize(takeNumber: () => IssuedNumber, expectedTotalCents?: number): void {
     this.requireStatus("draft", "finalize");
-    this.#finalAmounts = this.#calculate();
-    this.#number = takeNumber();
+    const amounts = this.#calculate();
+    if (expectedTotalCents !== undefined && expectedTotalCents !== amounts.totalCents) {
+      throw new ConflictError(
+        `invoice ${this.label} now totals ${amounts.totalCents} cents, not the ${expectedTotalCents} that was reviewed`,
+      );
+    }
+    this.#issued = takeNumber();
+    this.#finalAmounts = amounts;
     this.#status = "finalized";
   }
 
@@ -78,7 +89,8 @@ export class Invoice {
   }
 
   view(): InvoiceView {
-    const header = { id: this.id, matterId: this.matterId, status: this.#status, number: this.#number };
+    const issued = { number: this.#issued?.number ?? null, issuedOn: this.#issued?.issuedOn ?? null };
+    const header = { id: this.id, matterId: this.matterId, status: this.#status, ...issued };
     return Object.freeze({ ...header, ...(this.#finalAmounts ?? this.#calculate()) });
   }
 
@@ -95,8 +107,10 @@ export class Invoice {
   #lineFor(entry: TimeEntry, billsHours: boolean): InvoiceLine {
     const rateCents = billsHours ? this.#matter.rateCentsFor(entry.role) : null;
     const amountCents = rateCents === null ? null : divideRoundHalfUp(rateCents * entry.tenths, TENTHS_PER_HOUR);
-    const { id: entryId, role, minutes, tenths: billedTenths } = entry;
-    return Object.freeze({ entryId, role, minutes, billedTenths, rateCents, amountCents });
+    const { id: entryId, date, workerName, role, description, minutes, tenths: billedTenths } = entry;
+    return Object.freeze({
+      entryId, date, workerName, role, description, minutes, billedTenths, rateCents, amountCents,
+    });
   }
 }
 

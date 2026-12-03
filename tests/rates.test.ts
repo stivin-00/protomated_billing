@@ -72,3 +72,21 @@ describe("Decision 10: overrides are more than $0, at most 2 decimals, only for 
     expectError(() => matter.setRateOverride(role, 500), ValidationError);
   });
 });
+
+describe("Decision 10: an override is at most 10× the role's standard rate", () => {
+  it("accepts 10× (Partner $4,000) and rejects $4,000.01", () => {
+    const { matter } = hourlyMatter();
+
+    matter.setRateOverride("Partner", 4000);
+    expect(matter.rateCentsFor("Partner")).toBe(400000);
+    expectError(() => matter.setRateOverride("Partner", 4000.01), ValidationError);
+    expect(matter.rateCentsFor("Partner")).toBe(400000);
+  });
+
+  it("rejects a rate passed in cents, such as rateCentsFor() fed back in", () => {
+    const { matter } = hourlyMatter();
+
+    expectError(() => matter.setRateOverride("Partner", matter.rateCentsFor("Partner")), ValidationError);
+    expect(matter.rateCentsFor("Partner")).toBe(40000);
+  });
+});

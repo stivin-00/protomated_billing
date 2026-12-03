@@ -3,6 +3,7 @@ import { parseRole, type Role } from "./rates.js";
 
 const MAX_DESCRIPTION_LENGTH = 200;
 const MAX_MINUTES = 24 * 60;
+const MAX_AGE_YEARS = 3;
 const MINUTES_PER_TENTH = 6;
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -52,8 +53,14 @@ export class TimeEntry {
 function parseWorkDate(value: unknown, today: string): string {
   if (!isRealDate(value)) throw new ValidationError(`date must be a real YYYY-MM-DD date, got ${show(value)}`);
   if (value > today) throw new ValidationError(`date ${value} is in the future (today is ${today})`);
+  const earliest = yearsBefore(today, MAX_AGE_YEARS);
+  if (value < earliest) {
+    throw new ValidationError(`date ${value} is more than ${MAX_AGE_YEARS} years ago (earliest ${earliest})`);
+  }
   return value;
 }
+
+const yearsBefore = (date: string, years: number) => `${Number(date.slice(0, 4)) - years}${date.slice(4)}`;
 
 function isRealDate(value: unknown): value is string {
   if (typeof value !== "string" || !ISO_DATE.test(value)) return false;

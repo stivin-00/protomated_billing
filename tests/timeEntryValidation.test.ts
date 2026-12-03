@@ -126,3 +126,18 @@ describe("Decision 14: real date not in the future, name required, matter must e
     expectError(() => billing.recordTime(work("no-such-matter")), NotFoundError);
   });
 });
+
+describe("Decision 14: a date more than 3 years old is rejected", () => {
+  it("accepts exactly 3 years ago and rejects the day before", () => {
+    const { record } = setup();
+
+    expect(record({ date: "2023-06-15" })().date).toBe("2023-06-15");
+    expectError(record({ date: "2023-06-14" }), ValidationError);
+  });
+
+  it("rejects a mistyped year such as 1926", () => {
+    const { record } = setup();
+
+    expectError(record({ date: "1926-06-15" }), ValidationError);
+  });
+});

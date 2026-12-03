@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { Billing, InvalidStateError, systemClock } from "../src/index.js";
-import { expectError, newBilling, work } from "./helpers.js";
+import { Billing, InvalidStateError, InvoiceNumberer, systemClock, ValidationError } from "../src/index.js";
+import { expectError, newBilling, TestClock, work } from "./helpers.js";
 
 function setup(today = "2026-06-15") {
   const { billing, clock } = newBilling(today);
@@ -99,5 +99,46 @@ describe("Decision 17: year of finalization in the firm's time zone; one firm-wi
     const entry = billing.recordTime(work(matter.id, { date: "2026-12-31" }));
 
     expect(billing.finalizeInvoice(billing.createDraftInvoice(matter.id, [entry.id]).id).number).toBe("INV-2026-0001");
+  });
+});
+
+describe("Decision 16: numbering can continue from numbers already issued", () => {
+  it("continues after the highest number already issued in the current year", () => {
+    const clock = new TestClock("2026-06-15");
+    const numberer = new InvoiceNumberer(clock, ["INV-2025-0310", "INV-2026-0041", "INV-2026-0007"]);
+
+    expect(numberer.next().number).toBe("INV-2026-0042");
+    clock.date = "2027-01-01";
+    expect(numberer.next().number).toBe("INV-2027-0001");
+  });
+
+  it("rejects something that is not an invoice number (ValidationError)", () => {
+    expectError(() => new InvoiceNumberer(new TestClock("2026-06-15"), ["2026-0041"]), ValidationError);
+  });
+
+  it("two Billing objects sharing one numberer never issue the same number", () => {
+    const clock = new TestClock("2026-06-15");
+    const numberer = new InvoiceNumberer(clock);
+    const issue = () => {
+      const billing = new Billing(clock, numberer);
+      const matter = billing.addMatter({ name: "Lease review", billing: "hourly" });
+      const entry = billing.recordTime(work(matter.id));
+      return billing.finalizeInvoice(billing.createDraftInvoice(matter.id, [entry.id]).id).number;
+    };
+
+    expect([issue(), issue()]).toEqual(["INV-2026-0001", "INV-2026-0002"]);
+  });
+});
+
+describe("Decision 17: the invoice stores the date its number was issued", () => {
+  it("issuedOn is null on a draft and the finalization date afterwards, matching the number's year", () => {
+    const { billing, clock, draft } = setup("2026-12-31");
+    const created = draft();
+    expect(created.issuedOn).toBeNull();
+
+    clock.date = "2027-01-01";
+    const invoice = billing.finalizeInvoice(created.id);
+
+    expect([invoice.number, invoice.issuedOn]).toEqual(["INV-2027-0001", "2027-01-01"]);
   });
 });
